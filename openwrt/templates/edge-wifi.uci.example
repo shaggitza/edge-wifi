@@ -1,0 +1,30 @@
+# /etc/config/edge-wifi.example
+#
+# Copy to /etc/config/edge-wifi (mode 0600 root:root) and adjust. Every
+# option below is optional: the defaults shown here are used when the file or
+# the option is absent. An explicitly set but invalid value rejects the whole
+# configuration instead of silently falling back.
+
+config settings 'main'
+	# Directory holding clients.json and the hostapd PSK file. Created by the
+	# plugin and the installer with mode 0750 root:network. Must be absolute.
+	option dir '/etc/edge-wifi'
+
+	# hostapd's wpa_psk_file for the managed access point. It must match
+	# exactly one wifi-iface section, or the section named below. Must be
+	# absolute.
+	option psk_file '/etc/edge-wifi/psk'
+
+	# Optional UCI section name of the managed wifi-iface (for example the
+	# section name used in /etc/config/wireless). Leave unset to auto-detect;
+	# auto-detection requires exactly one wifi-iface whose wpa_psk_file
+	# matches the option above.
+	# option wireless_section 'iot'
+
+	# Group that may read the PSK file. hostapd runs with this group. The
+	# numeric GID is resolved from /etc/group at runtime; never hardcode one.
+	option hostapd_group 'network'
+
+	# Serializes database and PSK updates across concurrent rpcd calls. The
+	# file is created with mode 0600 and must be on a writable filesystem.
+	option lock_file '/var/lock/edge-wifi.lock'

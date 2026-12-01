@@ -1,0 +1,53 @@
+{
+  "title": "Edge Wi-Fi",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Edge Wi-Fi",
+        "menu_options": {
+          "adopt": "Use existing router settings",
+          "manual": "Enter router settings"
+        }
+      },
+      "adopt": {
+        "title": "Use existing router settings",
+        "description": "Confirm that you want to use the existing router settings for Edge Wi-Fi."
+      },
+      "manual": {
+        "title": "Enter router settings",
+        "description": "Enter the router's HTTPS address, login details, and certificate fingerprint.",
+        "data": {
+          "url": "Router URL",
+          "username": "Router username",
+          "password": "Router password",
+          "fingerprint": "SHA-256 certificate fingerprint"
+        }
+      },
+      "reconfigure": {
+        "title": "Update router settings",
+        "data": {
+          "url": "Router URL",
+          "username": "Router username",
+          "password": "Router password",
+          "fingerprint": "SHA-256 certificate fingerprint"
+        }
+      }
+    },
+    "error": {
+      "invalid_url": "Enter a valid HTTPS router URL.",
+      "invalid_fingerprint": "Enter a valid SHA-256 certificate fingerprint.",
+      "invalid_credentials": "Check the router username and password.",
+      "tls_fingerprint_mismatch": "The router certificate does not match the supplied fingerprint.",
+      "auth_failed": "The router rejected the login details.",
+      "cannot_connect": "Could not connect to the router.",
+      "save_failed": "Could not save the router settings.",
+      "store_error": "The saved router settings could not be used. Check the settings store and try again.",
+      "unknown": "An unexpected error occurred."
+    },
+    "abort": {
+      "already_configured": "Edge Wi-Fi is already configured.",
+      "entry_removed": "This Edge Wi-Fi configuration has been removed.",
+      "reconfigure_successful": "Router settings updated."
+    }
+  }
+}

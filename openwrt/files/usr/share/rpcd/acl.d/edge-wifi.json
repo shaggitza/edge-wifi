@@ -1,0 +1,7 @@
+{
+	"edge-wifi": {
+		"description": "Edge Wi-Fi: manage per-client IoT Wi-Fi passphrases",
+		"read": { "ubus": { "edge-wifi": [ "list", "reveal" ] } },
+		"write": { "ubus": { "edge-wifi": [ "add", "rename", "move", "unpin", "remove" ] } }
+	}
+}

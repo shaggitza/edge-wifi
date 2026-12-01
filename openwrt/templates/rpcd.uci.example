@@ -1,0 +1,18 @@
+# /etc/config/rpcd.example
+#
+# Dedicated, unprivileged login for Home Assistant. It is granted only the
+# edge-wifi ACL, so it can list, reveal, add, rename, move, unpin and remove
+# clients but can never call pin, import, reconcile or status_iface.
+#
+# Create the password hash interactively on the router. The plaintext never
+# belongs on a command line, in shell history, or in this file:
+#
+#     openssl passwd -6
+#
+# Paste only the printed crypt hash below, then restart rpcd.
+
+config login 'edge_wifi'
+	option username 'edge-wifi'
+	option password '<REPLACE_WITH_PASSWORD_HASH>'
+	list read 'edge-wifi'
+	list write 'edge-wifi'

@@ -1,0 +1,37 @@
+# Python environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Local runtime state and Home Assistant storage
+.runtime/
+.storage/
+
+# Secrets and certificates never belong in the repository
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+*.jks
+id_rsa*
+.env
+.env.*
+
+# Coverage and log output
+.coverage
+htmlcov/
+*.log
+
+# Editor and operating-system noise
+.DS_Store
+
+# Node tooling and build output
+node_modules/
+dist/
+build/
+*.egg-info/
+
+# uv.lock is tracked on purpose so every checkout resolves the same tools.

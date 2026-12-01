@@ -1,0 +1,48 @@
+# /etc/config/wireless.example
+#
+# Excerpt for the managed IoT access point. Values are placeholders: replace
+# the radio, bridge and VLAN names with local ones. Never commit a real SSID,
+# passphrase, MAC address or private address range here.
+#
+# There is deliberately no shared passphrase in this file. hostapd reads one
+# passphrase per client from wpa_psk_file, which the edge-wifi plugin owns
+# (mode 0640 root:network). Do not add "option key" or "option sae_password".
+
+config wifi-iface 'iot'
+	option device 'radio0'
+	option mode 'ap'
+	option network 'iot'
+	option ssid 'Example-IoT'
+	option encryption 'psk2+ccmp'
+	option wpa_psk_file '/etc/edge-wifi/psk'
+
+	# dynamic_vlan 2 tells hostapd to put stations on the VLAN named in their
+	# wpa_psk_file line (vlanid=<vid>). Without it the plugin offers only the
+	# default network.
+	option dynamic_vlan '2'
+	option vlan_tagged_interface 'eth0'
+
+	# Label shown in the Home Assistant panel for the default network.
+	option edge_label 'IoT'
+
+	option disabled '0'
+
+# Optional VLAN offered to clients. "name" is the network ID clients can be
+# moved to (lowercase [a-z0-9], at most 8 bytes); "vid" must be unique on this
+# wifi-iface; "edge_label" is what the panel shows. The iface option must name
+# the wifi-iface section above. Deleting a VLAN while clients still use it
+# keeps those clients listed (as network_missing) but withholds their PSK.
+config wifi-vlan
+	option iface 'iot'
+	option name 'vlan100'
+	option vid '100'
+	option network 'iotvlan'
+	option edge_label 'Example VLAN 100'
+
+# Second example VLAN, disabled by not being referenced by any client.
+config wifi-vlan
+	option iface 'iot'
+	option name 'vlan200'
+	option vid '200'
+	option network 'iotguest'
+	option edge_label 'Example Guest VLAN'

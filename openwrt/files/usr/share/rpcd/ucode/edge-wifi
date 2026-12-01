@@ -1,0 +1,907 @@
+// Edge Wi-Fi: rpcd ucode plugin (ubus object "edge-wifi").
+//
+// Home Assistant manages one Wi-Fi passphrase per IoT client. The managed
+// access point reads them from a hostapd wpa_psk_file with lines of the form:
+//
+//   keyid=<id> [vlanid=<vid> ]<mac> <passphrase>
+//
+// A fresh client carries the wildcard MAC until a device first connects with
+// its passphrase. hostapd logs "AP-STA-CONNECTED <mac> ... keyid=<id>", the
+// init script calls "pin", and the passphrase is bound to that device.
+//
+// Nothing here assumes an interface name, a group ID or an SSID: the managed
+// wifi-iface is resolved from UCI, its live interface name from netifd, and
+// hostapd's group from /etc/group. Ambiguous resolution, unreadable state and
+// reload failures fail closed; a corrupt database is never overwritten.
+'use strict';
+
+import { open, readfile, rename, mkdir, lstat, chmod, chown, unlink,
+         dirname, basename, realpath, readlink, popen, error } from 'fs';
+import { connect } from 'ubus';
+import { cursor } from 'uci';
+import * as nl80211 from 'nl80211';
+
+const ANY = '00:00:00:00:00:00';
+const DEFAULT = 'default';
+const MAX_CLIENTS = 64, MAX_NAME = 120, KEY_LENGTH = 20, MAX_NETWORKS = 16;
+// Decimal modes keep identical behaviour on every ucode version:
+// 384 = 0600, 416 = 0640, 488 = 0750.
+const MODE_DB = 384, MODE_PSK = 416, MODE_DIR = 488;
+// No 0/O, 1/l/I: passphrases are read aloud or typed on a phone.
+const ALPHABET = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const IFNAME_RE = /^[a-zA-Z0-9_.-]{1,15}$/;
+const SECTION_RE = /^[A-Za-z0-9_]{1,64}$/;
+
+function fail(message) { return { error: message }; }
+
+// ---------------------------------------------------------------------------
+// Configuration and identity
+// ---------------------------------------------------------------------------
+
+// Absolute path without control bytes, spaces or a trailing slash. Returns
+// null for anything else so that a typo cannot silently select another path.
+function absolute_path(value) {
+	if (type(value) != 'string' || length(value) < 2 || length(value) > 200)
+		return null;
+	if (substr(value, 0, 1) != '/')
+		return null;
+	for (let i = 0; i < length(value); i++) {
+		let c = ord(value, i);
+		if (c < 33 || c == 127)
+			return null;
+	}
+	for (let part in split(substr(value, 1), '/'))
+		if (!length(part) || part == '.' || part == '..')
+			return null;
+	return value;
+}
+
+// Resolve parent aliases (including OpenWrt's /var), even before creating
+// the state directory. A managed path itself must never be a symlink.
+function canonical(path, kind) {
+	let st = lstat(path);
+	if (st != null)
+		return st.type == kind && (kind != 'file' || st.nlink == 1) ? realpath(path) : null;
+	if (error() != 'No such file or directory')
+		return null;
+	let parent = dirname(path), base = realpath(parent);
+	if (base == null)
+		base = canonical(parent, 'directory');
+	return base == null ? null : (base == '/' ? '' : base) + '/' + basename(path);
+}
+
+// /etc/config/edge-wifi (optional): config settings 'main'. Any explicitly set
+// option that is invalid rejects the whole configuration instead of falling
+// back to a default the administrator did not ask for.
+function config() {
+	let c = cursor(), s = null;
+	let cfgstat = lstat('/etc/config/edge-wifi');
+	if (!cfgstat && error() != 'No such file or directory')
+		return null;
+	if (cfgstat != null) {
+		let loaded = null;
+		try { loaded = c.load('edge-wifi'); } catch (e) { loaded = null; }
+		if (!loaded)
+			return null;  // present but unreadable or malformed
+		try {
+			s = c.get_all('edge-wifi', 'main');
+			if (s == null && c.error() != 'Entry not found')
+				return null;
+		} catch (e) {
+			return null;
+		}
+	}
+	if (s != null && (type(s) != 'object' || s['.type'] != 'settings'))
+		return null;
+	if (s == null)
+		s = {};
+
+	let dir = s.dir == null ? '/etc/edge-wifi' : absolute_path(s.dir);
+	let psk = s.psk_file == null ? (dir == null ? null : dir + '/psk') : absolute_path(s.psk_file);
+	let lock = s.lock_file == null ? '/var/lock/edge-wifi.lock' : absolute_path(s.lock_file);
+	let group = s.hostapd_group == null ? 'network' : s.hostapd_group;
+	let section = null;
+
+	if (dir == null || psk == null || lock == null)
+		return null;
+	let paths = [];
+	for (let path in [dir, dir + '/clients.json', psk, lock]) {
+		let resolved = canonical(path, !length(paths) ? 'directory' : 'file');
+		if (resolved == null || index(paths, resolved) >= 0)
+			return null;
+		push(paths, resolved);
+	}
+	if (type(group) != 'string' || !match(group, /^[A-Za-z0-9_.-]{1,32}$/))
+		return null;
+	if (s.wireless_section != null && s.wireless_section != '') {
+		if (type(s.wireless_section) != 'string' || !match(s.wireless_section, SECTION_RE))
+			return null;
+		section = s.wireless_section;
+	}
+
+	return { dir, psk_file: psk, lock_file: lock, hostapd_group: group, wireless_section: section };
+}
+
+function db_path(cfg) { return cfg.dir + '/clients.json'; }
+
+// hostapd runs with a dedicated group; its numeric ID is resolved from
+// /etc/group every time so that a distribution change cannot break access.
+function group_gid(name) {
+	let text = readfile('/etc/group');
+	if (text == null)
+		return null;
+	for (let line in split(text, '\n')) {
+		let f = split(line, ':');
+		if (length(f) >= 3 && f[0] == name && match(f[2], /^[0-9]{1,10}$/))
+			return +f[2];
+	}
+	return null;
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+function valid_mac(mac) {
+	if (type(mac) != 'string' || !match(mac, /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) || mac == ANY)
+		return false;
+	// Unicast only: the least significant bit of the first octet must be 0.
+	return (hex(substr(mac, 0, 2)) & 1) == 0;
+}
+
+function valid_id(id) { return type(id) == 'string' && match(id, /^[a-z0-9]{1,16}$/); }
+function valid_network(id) { return type(id) == 'string' && match(id, /^[a-z0-9]{1,8}$/); }
+
+// length() counts bytes in ucode, which is what the HA panel and the database
+// both mean by a name limit.
+function valid_name(name) {
+	if (type(name) != 'string' || length(name) < 1 || length(name) > MAX_NAME)
+		return false;
+	for (let i = 0; i < length(name); i++) {
+		let c = ord(name, i);
+		if (c < 32 || c == 127)
+			return false;
+	}
+	return trim(name) == name;
+}
+
+// WPA2 passphrase: 8 to 63 printable ASCII bytes.
+function valid_key(key) {
+	if (type(key) != 'string' || length(key) < 8 || length(key) > 63)
+		return false;
+	for (let i = 0; i < length(key); i++) {
+		let c = ord(key, i);
+		if (c < 32 || c > 126)
+			return false;
+	}
+	return true;
+}
+
+function valid_client(id, client) {
+	if (!valid_id(id) || type(client) != 'object')
+		return false;
+	for (let field in client)
+		if (index(['name', 'key', 'mac', 'created', 'pinned_at', 'network'], field) < 0)
+			return false;
+	if (!valid_name(client.name) || !valid_key(client.key))
+		return false;
+	if (client.mac != null && !valid_mac(client.mac))
+		return false;
+	if (client.network != null && !valid_network(client.network))
+		return false;
+	if (type(client.created) != 'int' || !('mac' in client))
+		return false;
+	if (client.pinned_at != null && type(client.pinned_at) != 'int')
+		return false;
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+function unique_bindings(clients) {
+	let secrets = [], macs = [];
+	for (let id in clients) {
+		let c = clients[id];
+		if (index(secrets, c.key) >= 0 || (c.mac && index(macs, c.mac) >= 0))
+			return false;
+		push(secrets, c.key);
+		if (c.mac)
+			push(macs, c.mac);
+	}
+	return true;
+}
+
+function load(cfg, importing) {
+	let path = db_path(cfg), st = lstat(path);
+	if (st == null) {
+		if (error() != 'No such file or directory')
+			return null;
+		let psk = lstat(cfg.psk_file);
+		if (psk == null && error() != 'No such file or directory')
+			return null;
+		if (psk && psk.type != 'file')
+			return null;
+		if (psk && psk.size > 0 && !importing)
+			return fail('migration required');
+		return { clients: {} };
+	}
+	if (st.type != 'file')
+		return null;
+
+	let text = readfile(path), db = null;
+	if (text == null)
+		return null;
+	try { db = json(text); } catch (e) { return null; }
+
+	if (type(db) != 'object' || type(db.clients) != 'object')
+		return null;
+	for (let field in db)
+		if (field != 'clients' && field != 'pending_apply')
+			return null;
+	if ('pending_apply' in db && type(db.pending_apply) != 'bool')
+		return null;
+	let ids = keys(db.clients);
+	if (ids == null || length(ids) > MAX_CLIENTS)
+		return null;
+	for (let id in ids)
+		if (!valid_client(id, db.clients[id]))
+			return null;
+	return unique_bindings(db.clients) ? db : null;
+}
+
+function random_text(n) {
+	let f = open('/dev/urandom', 'r');
+	if (f == null)
+		return null;
+	let out = '', guard = 0;
+	while (length(out) < n && guard++ < 64) {
+		let bytes = f.read(32);
+		if (bytes == null || length(bytes) != 32) {
+			f.close();
+			return null;
+		}
+		for (let i = 0; i < length(bytes) && length(out) < n; i++) {
+			let b = ord(bytes, i);
+			// Rejection sampling keeps every character equally likely.
+			if (b < 256 - 256 % length(ALPHABET))
+				out += substr(ALPHABET, b % length(ALPHABET), 1);
+		}
+	}
+	f.close();
+	return length(out) == n ? out : null;
+}
+
+// ---------------------------------------------------------------------------
+// Managed access point and its networks
+// ---------------------------------------------------------------------------
+
+function runtime_ifname(section) {
+	if (type(section) != 'string' || !match(section, SECTION_RE))
+		return null;
+	let bus = null, status = null;
+	try {
+		bus = connect();
+		if (bus)
+			status = bus.call('network.wireless', 'status', {});
+	} catch (e) {
+		status = null;
+	}
+	if (bus) {
+		try { bus.disconnect(); } catch (e) { }
+	}
+	if (type(status) != 'object')
+		return null;
+	for (let radio in status) {
+		let interfaces = status[radio]?.interfaces;
+		if (status[radio]?.up !== true || type(interfaces) != 'array')
+			continue;
+		for (let iface in interfaces) {
+			if (iface?.section == section && iface.up !== false && type(iface.ifname) == 'string' &&
+			    match(iface.ifname, IFNAME_RE))
+				return iface.ifname;
+		}
+	}
+	return null;
+}
+
+// Single AP contract: either the configured wifi-iface section, or exactly one
+// wifi-iface whose wpa_psk_file matches. Anything else (zero, several, a
+// section that does not use the configured file) is rejected.
+function resolve_ap(cfg) {
+	let c = cursor(), matches = [];
+	try { if (!c.load('wireless')) return null; } catch (e) { return null; }
+	c.foreach('wireless', 'wifi-iface', function(s) {
+		if (s.wpa_psk_file != cfg.psk_file)
+			return;
+		push(matches, s);
+	});
+	if (length(matches) != 1)
+		return null;
+	let found = matches[0];
+	if (found.mode != 'ap' || found.disabled == '1' ||
+	    (cfg.wireless_section != null && found['.name'] != cfg.wireless_section))
+		return null;
+	let ifname = runtime_ifname(found['.name']);
+	if (ifname == null)
+		return null;
+	return { uci: found, section: found['.name'], ifname };
+}
+
+function networks(cfg, ap) {
+	let out = [];
+	push(out, { id: DEFAULT, name: ap.uci.edge_label ?? 'IoT', vid: 0, network: ap.uci.network });
+	if (ap.uci.dynamic_vlan != '1' && ap.uci.dynamic_vlan != '2')
+		return out;
+	let c = cursor();
+	try { c.load('wireless'); } catch (e) { return out; }
+	c.foreach('wireless', 'wifi-vlan', function(s) {
+		if (s.iface != ap.section || !valid_network(s.name) || s.name == DEFAULT)
+			return;
+		if (type(s.vid) != 'string' || !match(s.vid, /^[0-9]{1,4}$/))
+			return;
+		let vid = +s.vid;
+		if (vid < 1 || vid > 4094 || length(out) >= MAX_NETWORKS)
+			return;
+		if (filter(out, n => n.id == s.name || n.vid == vid)[0])
+			return;
+		push(out, { id: s.name, name: s.edge_label ?? s.name, vid, network: s.network });
+	});
+	return out;
+}
+
+function find_network(list, id) {
+	return filter(list, n => n.id == (id ?? DEFAULT))[0];
+}
+
+// ---------------------------------------------------------------------------
+// Atomic writes, reload and transactions
+// ---------------------------------------------------------------------------
+
+// No getpid() exists in ucode; /proc/self resolves to the current PID. The
+// timestamp is only a fallback for environments without procfs.
+function process_id() {
+	let pid = readlink('/proc/self');
+	if (type(pid) == 'string' && match(pid, /^[0-9]{1,10}$/))
+		return pid;
+	return sprintf('%d', time());
+}
+
+// Unique temp name, exclusive create, full write check, symlink refusal, then
+// rename into place: a power cut leaves the old file or the new one.
+function write_atomic(path, text, mode, gid) {
+	if (!canonical(path, 'file'))
+		return false;
+	let tmp = sprintf('%s.tmp.%s', path, process_id());
+	// Exclusive creation also protects configured paths that resemble temp names.
+
+	let fd = open(tmp, 'wx', mode);
+	if (fd == null)
+		return false;
+	let written = fd.write(text);
+	let flushed = (written == length(text) && fd.flush() != null);
+	let closed = (fd.close() != null);
+	if (!flushed || !closed) {
+		unlink(tmp);
+		return false;
+	}
+
+	let info = lstat(tmp);
+	if (info == null || info.type != 'file') {
+		unlink(tmp);
+		return false;
+	}
+	if (chown(tmp, 0, gid) == null || chmod(tmp, mode) == null) {
+		unlink(tmp);
+		return false;
+	}
+	if (rename(tmp, path) == null) {
+		unlink(tmp);
+		return false;
+	}
+	return true;
+}
+
+function ensure_dir(cfg, gid) {
+	let st = lstat(cfg.dir);
+	if (st == null) {
+		if (error() != 'No such file or directory' || mkdir(cfg.dir) == null)
+			return false;
+	} else if (st.type != 'directory') {
+		return false;
+	}
+	return chown(cfg.dir, 0, gid) != null && chmod(cfg.dir, MODE_DIR) != null;
+}
+
+// hostapd_cli reports success as exactly "OK" on stdout and exit code 0.
+function reload(ifname) {
+	if (type(ifname) != 'string' || !match(ifname, IFNAME_RE))
+		return false;
+	let proc = popen('hostapd_cli -i ' + ifname + ' reload_wpa_psk 2>/dev/null', 'r');
+	if (proc == null)
+		return false;
+
+	let out = '';
+	while (1) {
+		let chunk = proc.read(4096);
+		if (chunk == null || length(chunk) == 0)
+			break;
+		out += chunk;
+	}
+	let rc = proc.close();
+	return rc === 0 && trim(out) == 'OK';
+}
+
+function transaction(cfg, fn) {
+	let lk = open(cfg.lock_file, 'a', 384);
+	if (lk == null)
+		return fail('cannot lock');
+	if (!lk.lock('x')) {
+		lk.close();
+		return fail('cannot lock');
+	}
+	let result;
+	try {
+		result = fn();
+	} catch (e) {
+		result = fail('internal error');
+	}
+	lk.lock('u');
+	lk.close();
+	return result;
+}
+
+// A client whose VLAN was deleted stays in the database (and is reported as
+// network_missing) but gets no PSK line. It must never fall back to the
+// default network, which would silently change its VLAN.
+function render(db, list) {
+	let lines = '';
+	for (let id in sort(keys(db.clients))) {
+		let c = db.clients[id], net = find_network(list, c.network);
+		if (net == null)
+			continue;
+		lines += sprintf('keyid=%s %s%s %s\n', id,
+			net.vid ? sprintf('vlanid=%d ', net.vid) : '',
+			c.mac ?? ANY, c.key);
+	}
+	return lines;
+}
+
+// Returns null on success or a public error string. The database is written
+// before the PSK file; a reload failure is reported, never swallowed.
+function save(cfg, db) {
+	let gid = group_gid(cfg.hostapd_group);
+	if (gid == null)
+		return 'hostapd group not found';
+	let ap = resolve_ap(cfg);
+	if (ap == null)
+		return 'access point unresolved';
+	if (!unique_bindings(db.clients))
+		return 'duplicate passphrase or MAC';
+	db.pending_apply = true;
+	if (!ensure_dir(cfg, gid))
+		return 'not saved';
+	if (!write_atomic(db_path(cfg), sprintf('%J\n', db), MODE_DB, gid))
+		return 'not saved';
+	if (!write_atomic(cfg.psk_file, render(db, networks(cfg, ap)), MODE_PSK, gid))
+		return 'not saved';
+	if (!reload(ap.ifname))
+		return 'reload failed';
+	db.pending_apply = false;
+	return write_atomic(db_path(cfg), sprintf('%J\n', db), MODE_DB, gid) ? null : 'not saved';
+}
+
+// ---------------------------------------------------------------------------
+// Best-effort station and lease information for the panel
+// ---------------------------------------------------------------------------
+
+function stations(ap, list) {
+	let out = {};
+	for (let n in list) {
+		let dev = n.vid ? sprintf('%s-%s', ap.ifname, n.id) : ap.ifname;
+		let found = null;
+		try {
+			found = nl80211.request(nl80211.const.NL80211_CMD_GET_STATION,
+				nl80211.const.NLM_F_DUMP, { dev });
+		} catch (e) {
+			found = null;
+		}
+		for (let s in found ?? []) {
+			let mac = lc(s.mac ?? '');
+			if (valid_mac(mac))
+				out[mac] = { signal: s.sta_info?.signal,
+					connected_time: s.sta_info?.connected_time, network: n.id };
+		}
+	}
+	return out;
+}
+
+function leases() {
+	let out = {};
+	for (let line in split(readfile('/tmp/dhcp.leases') ?? '', '\n')) {
+		let f = split(line, ' ');
+		if (length(f) >= 4 && match(f[0], /^[0-9]+$/) && (+f[0] == 0 || +f[0] >= time()))
+			out[lc(f[1])] = { ip: f[2], hostname: f[3] == '*' ? null : f[3] };
+	}
+	return out;
+}
+
+function kick(ap, mac) {
+	if (!mac || ap == null)
+		return;
+	let bus = null;
+	try {
+		bus = connect();
+		if (bus)
+			bus.call('hostapd.' + ap.ifname, 'del_client',
+				{ addr: mac, reason: 3, deauth: true, ban_time: 0 });
+	} catch (e) {
+		/* best effort */
+	}
+	if (bus) {
+		try { bus.disconnect(); } catch (e) { }
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ubus methods
+// ---------------------------------------------------------------------------
+
+const methods = {
+	list: {
+		args: {},
+		call: function() {
+			let cfg = config();
+			if (cfg == null)
+				return fail('invalid configuration');
+			let db = load(cfg);
+			if (db == null)
+				return fail('corrupt database');
+			if (db.error)
+				return db;
+			let ap = resolve_ap(cfg);
+			if (ap == null)
+				return fail('access point unresolved');
+
+			let list = networks(cfg, ap), online = stations(ap, list), lease = leases();
+			let clients = [], known = {};
+			for (let id in sort(keys(db.clients))) {
+				let c = db.clients[id];
+				let s = c.mac ? online[c.mac] : null;
+				let l = c.mac ? lease[c.mac] : null;
+				if (c.mac)
+					known[c.mac] = true;
+				push(clients, {
+					id, name: c.name, mac: c.mac, pinned: !!c.mac, created: c.created,
+					network: c.network ?? DEFAULT,
+					network_missing: find_network(list, c.network) == null,
+					online: !!s, signal: s?.signal, connected_time: s?.connected_time,
+					online_network: s?.network, ip: l?.ip, hostname: l?.hostname
+				});
+			}
+
+			let unknown = [];
+			for (let mac in sort(keys(online)))
+				if (!known[mac])
+					push(unknown, { mac, signal: online[mac].signal,
+						ip: lease[mac]?.ip, hostname: lease[mac]?.hostname });
+
+			return {
+				ssid: ap.uci.ssid ?? null,
+				networks: map(list, n => ({ id: n.id, name: n.name, vid: n.vid })),
+				clients, unknown
+			};
+		}
+	},
+
+	add: {
+		args: { name: 'string', network: 'string' },
+		call: function(request) {
+			let cfg = config();
+			if (cfg == null)
+				return fail('invalid configuration');
+			let name = request.args.name, network = request.args.network ?? DEFAULT;
+			if (!valid_name(name))
+				return fail('invalid name');
+			if (!valid_network(network))
+				return fail('unknown network');
+
+			return transaction(cfg, function() {
+				let db = load(cfg);
+				if (db == null)
+					return fail('corrupt database');
+				if (db.error)
+					return db;
+				let ap = resolve_ap(cfg);
+				if (ap == null)
+					return fail('access point unresolved');
+				if (!find_network(networks(cfg, ap), network))
+					return fail('unknown network');
+				if (length(keys(db.clients)) >= MAX_CLIENTS)
+					return fail('too many clients');
+
+				let id = null;
+				for (let i = 0; i < 100 && id == null; i++) {
+					let suffix = lc(random_text(7));
+					if (suffix == null)
+						return fail('entropy unavailable');
+					if (!db.clients['c' + suffix])
+						id = 'c' + suffix;
+				}
+				if (id == null)
+					return fail('not saved');
+
+				let key = random_text(KEY_LENGTH);
+				if (key == null)
+					return fail('entropy unavailable');
+				db.clients[id] = { name, key, mac: null, created: time() };
+				if (network != DEFAULT)
+					db.clients[id].network = network;
+
+				let err = save(cfg, db);
+				return err ? fail(err) : { id, name, key, network };
+			});
+		}
+	},
+
+	rename: {
+		args: { id: 'string', name: 'string' },
+		call: function(request) {
+			let cfg = config();
+			if (cfg == null)
+				return fail('invalid configuration');
+			if (!valid_name(request.args.name))
+				return fail('invalid name');
+
+			return transaction(cfg, function() {
+				let db = load(cfg);
+				if (db == null)
+					return fail('corrupt database');
+				if (db.error)
+					return db;
+				let c = db.clients[request.args.id];
+				if (!c)
+					return fail('unknown client');
+				c.name = request.args.name;
+				let err = save(cfg, db);
+				return err ? fail(err) : { id: request.args.id };
+			});
+		}
+	},
+
+	// Moving a client disconnects its device so it rejoins on the new network.
+	move: {
+		args: { id: 'string', network: 'string' },
+		call: function(request) {
+			let cfg = config();
+			if (cfg == null)
+				return fail('invalid configuration');
+			let network = request.args.network;
+			if (!valid_network(network))
+				return fail('unknown network');
+
+			return transaction(cfg, function() {
+				let db = load(cfg);
+				if (db == null)
+					return fail('corrupt database');
+				if (db.error)
+					return db;
+				let ap = resolve_ap(cfg);
+				if (ap == null)
+					return fail('access point unresolved');
+				let c = db.clients[request.args.id];
+				if (!c)
+					return fail('unknown client');
+				if (!find_network(networks(cfg, ap), network))
+					return fail('unknown network');
+				if (!db.pending_apply && (c.network ?? DEFAULT) == network)
+					return { id: request.args.id, network };
+
+				if (network == DEFAULT)
+					delete c.network;
+				else
+					c.network = network;
+				let err = save(cfg, db);
+				if (err)
+					return fail(err);
+				kick(ap, c.mac);
+				return { id: request.args.id, network };
+			});
+		}
+	},
+
+	reveal: {
+		args: { id: 'string' },
+		call: function(request) {
+			let cfg = config();
+			if (cfg == null)
+				return fail('invalid configuration');
+			let db = load(cfg);
+			if (db == null)
+				return fail('corrupt database');
+			if (db.error)
+				return db;
+			let c = db.clients[request.args.id];
+			return c ? { id: request.args.id, key: c.key } : fail('unknown client');
+		}
+	},
+
+	// Forget the device: the next device to connect with the passphrase owns it.
+	unpin: {
+		args: { id: 'string' },
+		call: function(request) {
+			let cfg = config();
+			if (cfg == null)
+				return fail('invalid configuration');
+
+			return transaction(cfg, function() {
+				let db = load(cfg);
+				if (db == null)
+					return fail('corrupt database');
+				if (db.error)
+					return db;
+				let c = db.clients[request.args.id];
+				if (!c)
+					return fail('unknown client');
+				let mac = c.mac;
+				if (!db.pending_apply && !mac)
+					return { id: request.args.id };
+				c.mac = null;
+				delete c.pinned_at;
+				let err = save(cfg, db);
+				if (err)
+					return fail(err);
+				let ap = resolve_ap(cfg);
+				kick(ap, mac);
+				return { id: request.args.id };
+			});
+		}
+	},
+
+	remove: {
+		args: { id: 'string' },
+		call: function(request) {
+			let cfg = config();
+			if (cfg == null)
+				return fail('invalid configuration');
+
+			return transaction(cfg, function() {
+				let db = load(cfg);
+				if (db == null)
+					return fail('corrupt database');
+				if (db.error)
+					return db;
+				let c = db.clients[request.args.id];
+				if (!c)
+					return fail('unknown client');
+				let mac = c.mac;
+				delete db.clients[request.args.id];
+				let err = save(cfg, db);
+				if (err)
+					return fail(err);
+				let ap = resolve_ap(cfg);
+				kick(ap, mac);
+				return { id: request.args.id };
+			});
+		}
+	},
+
+	// Root only (init.d/edge-wifi): a device connected with an unbound client's
+	// passphrase now owns that client.
+	pin: {
+		args: { id: 'string', mac: 'string' },
+		call: function(request) {
+			let cfg = config();
+			if (cfg == null)
+				return fail('invalid configuration');
+
+			return transaction(cfg, function() {
+				let db = load(cfg);
+				if (db == null)
+					return fail('corrupt database');
+				if (db.error)
+					return db;
+				let c = db.clients[request.args.id];
+				let mac = lc(request.args.mac ?? '');
+				if (!c || !valid_mac(mac))
+					return fail('invalid');
+				if (c.mac) {
+					let err = db.pending_apply ? save(cfg, db) : null;
+					return err ? fail(err) : { id: request.args.id, mac: c.mac };
+				}
+				c.mac = mac;
+				c.pinned_at = time();
+				let err = save(cfg, db);
+				return err ? fail(err) : { id: request.args.id, mac };
+			});
+		}
+	},
+
+	// Root only: migrate passphrases created before this plugin managed them.
+	import: {
+		args: { clients: [] },
+		call: function(request) {
+			let cfg = config();
+			if (cfg == null)
+				return fail('invalid configuration');
+			let list = request.args.clients ?? [];
+			if (type(list) != 'array')
+				return fail('invalid client');
+
+			return transaction(cfg, function() {
+				let db = load(cfg, length(list) > 0);
+				if (db == null)
+					return fail('corrupt database');
+				if (db.error)
+					return db;
+				if (length(keys(db.clients)) + length(list) > MAX_CLIENTS)
+					return fail('too many clients');
+
+				let ap = resolve_ap(cfg);
+				if (!ap)
+					return fail('access point unresolved');
+				let active = networks(cfg, ap), seen = {};
+				for (let c in list) {
+					if (type(c) != 'object' || !valid_id(c.id) || seen[c.id] || db.clients[c.id])
+						return fail('invalid client');
+					if (!valid_name(c.name) || !valid_key(c.key))
+						return fail('invalid client');
+					if (c.mac != null && !valid_mac(lc(c.mac)))
+						return fail('invalid client');
+					if (c.network != null && (!valid_network(c.network) || !find_network(active, c.network)))
+						return fail('invalid client');
+					seen[c.id] = true;
+				}
+
+				for (let c in list) {
+					let entry = { name: c.name, key: c.key,
+						mac: c.mac == null ? null : lc(c.mac), created: time() };
+					if (c.network != null)
+						entry.network = c.network;
+					db.clients[c.id] = entry;
+				}
+
+				let err = save(cfg, db);
+				return err ? fail(err) : { count: length(keys(db.clients)) };
+			});
+		}
+	},
+
+	// Root only: re-render the PSK file from the database and reload hostapd.
+	// Used after boot and after wireless or VLAN changes.
+	reconcile: {
+		args: {},
+		call: function() {
+			let cfg = config();
+			if (cfg == null)
+				return fail('invalid configuration');
+
+			return transaction(cfg, function() {
+				let db = load(cfg);
+				if (db == null)
+					return fail('corrupt database');
+				if (db.error)
+					return db;
+				let err = save(cfg, db);
+				if (err)
+					return fail(err);
+				return { clients: length(keys(db.clients)) };
+			});
+		}
+	},
+
+	// Root only (init.d/edge-wifi): the exact live interface of the managed AP.
+	status_iface: {
+		args: {},
+		call: function() {
+			let cfg = config();
+			if (cfg == null)
+				return fail('invalid configuration');
+			let ap = resolve_ap(cfg);
+			return ap ? { ifname: ap.ifname } : fail('access point unresolved');
+		}
+	}
+};
+
+return { 'edge-wifi': methods };

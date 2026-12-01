@@ -1,0 +1,108 @@
+#!/bin/sh /etc/rc.common
+# Edge Wi-Fi: bind each client passphrase to the first device that uses it.
+#
+# hostapd logs "AP-STA-CONNECTED <mac> ... keyid=<id>" on the managed access
+# point. This service resolves that access point through the edge-wifi rpcd
+# plugin (never a hardcoded interface name) and calls "edge-wifi pin" only for
+# exact hostapd connection events of that interface.
+#
+# "pin" is not part of the Home Assistant ACL; only root can call it.
+START=99
+USE_PROCD=1
+
+start_service() {
+	# Keep the PSK file in sync with the database after boot or a wireless
+	# reload. Best effort: rpcd may not be ready yet, and the watcher below
+	# retries resolution whenever the interface is unknown.
+	if reply=$(ubus call edge-wifi reconcile); then
+		message=$(printf '%s' "$reply" | jsonfilter -e '@.error')
+		[ -z "$message" ] || logger -t edge-wifi "reconcile: $message"
+	else
+		logger -t edge-wifi "reconcile call failed"
+	fi
+
+	procd_open_instance
+	procd_set_param command /bin/sh -c '
+		iface=
+		events=0
+
+		resolve() {
+			iface=$(ubus call edge-wifi status_iface 2>/dev/null |
+				sed -n "s/.*\"ifname\"[[:space:]]*:[[:space:]]*\"\([A-Za-z0-9_.-][A-Za-z0-9_.-]*\)\".*/\1/p")
+			case "$iface" in
+				""|*[!A-Za-z0-9_.-]*) iface= ;;
+			esac
+			[ ${#iface} -le 15 ] || iface=
+		}
+
+		resolve
+
+		work=$(mktemp -d) || exit 1
+		reader=
+		cleanup() {
+			if [ -n "$reader" ]; then
+				kill "$reader" 2>/dev/null || :
+				wait "$reader" 2>/dev/null || :
+			fi
+			rm -f "$work/events"
+			rmdir "$work"
+		}
+		trap cleanup EXIT
+		trap "exit 0" INT TERM HUP
+		mkfifo "$work/events" || exit 1
+		logread -f -e AP-STA-CONNECTED >"$work/events" &
+		reader=$!
+		while IFS= read -r line; do
+			# Only hostapd messages; the daemon tag ends with "hostapd: ".
+			case "${line%%: *}" in
+				hostapd|*" hostapd") msg=${line#*: } ;;
+				*) continue ;;
+			esac
+
+			events=$((events + 1))
+			if [ -z "$iface" ] || [ $((events % 16)) -eq 0 ]; then
+				resolve
+			fi
+			[ -n "$iface" ] || continue
+
+			# Exact interface and exact event, then a whole MAC token.
+			case "$msg" in
+				"$iface: AP-STA-CONNECTED "*) ;;
+				*) continue ;;
+			esac
+			rest=${msg#"$iface: AP-STA-CONNECTED "}
+			mac=${rest%% *}
+			case "$mac" in
+				[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]) ;;
+				*) continue ;;
+			esac
+
+			# keyid must follow whitespace, fit 1..16 [a-z0-9] and end at
+			# whitespace or end of line. Overlong or prefixed tokens fail.
+			case "$rest" in
+				*" keyid="*) ;;
+				*) continue ;;
+			esac
+			id=${rest#* keyid=}
+			id=${id%% *}
+			case "$id" in
+				""|*[!a-z0-9]*) continue ;;
+			esac
+			[ ${#id} -le 16 ] || continue
+
+			if reply=$(ubus call edge-wifi pin "{\"id\":\"$id\",\"mac\":\"$mac\"}"); then
+				if [ -n "$reply" ]; then
+					message=$(printf "%s" "$reply" | jsonfilter -e "@.error")
+					[ -z "$message" ] || logger -t edge-wifi "pin: $message"
+				fi
+			else
+				logger -t edge-wifi "pin call failed"
+			fi
+		done <"$work/events"'
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger "wireless" "edge-wifi"
+}
