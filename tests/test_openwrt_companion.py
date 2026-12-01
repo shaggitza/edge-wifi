@@ -365,7 +365,7 @@ def run_watcher(tmp_path, lines, ifname="test-ap0"):
         "#!/bin/sh\n"
         'printf "%s\\n" "$*" >> "$UBUS_LOG"\n'
         'if [ "$1" = call ] && [ "$2" = edge-wifi ] && [ "$3" = status_iface ]; then\n'
-        f"  printf '{{\\\"ifname\\\":\\\"%s\\\"}}\\n' '{ifname}'\n"
+        f"  printf '{{\"ifname\":\"%s\"}}\\n' '{ifname}'\n"
         "fi\n"
     )
     logread = binaries / "logread"
